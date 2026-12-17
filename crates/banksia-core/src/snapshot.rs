@@ -72,6 +72,72 @@ pub struct MailFolderEntry {
     pub delta_link: Option<String>,
 }
 
+/// Serialisation format of a backed-up message payload.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageFormat {
+    /// RFC 5322 MIME downloaded from `/messages/{id}/$value`.
+    #[default]
+    Mime,
+    /// Opaque Exchange Fast Transfer Format stream exported via
+    /// `/admin/exchange/mailboxes/{mailboxId}/exportItems`.
+    Ftf,
+}
+
+/// Exchange message properties not carried by RFC 5322 MIME.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_draft: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag_status: Option<String>,
+}
+
+impl MessageMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.is_read.is_none()
+            && self.is_draft.is_none()
+            && self.importance.is_none()
+            && self.categories.is_empty()
+            && self.flag_status.is_none()
+    }
+
+    /// JSON body for `PATCH /users/{id}/messages/{id}` covering writable
+    /// non-MIME properties. `isDraft` is omitted because Exchange rejects
+    /// changing `PR_MESSAGE_FLAGS` (`0x0E07`) after message creation.
+    pub fn patch_body(&self) -> Option<serde_json::Value> {
+        let mut obj = serde_json::Map::new();
+        if let Some(v) = self.is_read {
+            obj.insert("isRead".into(), serde_json::Value::Bool(v));
+        }
+        if let Some(v) = &self.importance {
+            obj.insert("importance".into(), serde_json::Value::String(v.clone()));
+        }
+        if !self.categories.is_empty() {
+            obj.insert(
+                "categories".into(),
+                serde_json::Value::Array(
+                    self.categories
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(v) = &self.flag_status {
+            obj.insert("flag".into(), serde_json::json!({ "flagStatus": v }));
+        }
+        (!obj.is_empty()).then_some(serde_json::Value::Object(obj))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MessageEntry {
     pub id: String,
@@ -81,7 +147,17 @@ pub struct MessageEntry {
     pub from: Option<String>,
     pub received: Option<String>,
     pub internet_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<MessageFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MessageMetadata>,
     pub content: ContentRef,
+}
+
+impl MessageEntry {
+    pub fn content_format(&self) -> MessageFormat {
+        self.format.unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

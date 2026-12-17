@@ -29,7 +29,9 @@ Each app needs application permissions and a tenant admin to grant consent. Use 
 | Resolve users | `User.ReadBasic.All` | Map a UPN or object id to the user and check it still exists. Needed by backup, restore plan, restore apply and restore tests. | None in version 1.0: Graph needs this permission to read `/users/{id}` even when `{id}` is an object id. |
 | Mailbox backup | `Mail.Read` | Folders, message delta, MIME. | Exchange RBAC for Applications: assign `Application Mail.Read` with a management scope covering only backed-up mailboxes. |
 | OneDrive backup | `Files.Read.All` | Drive delta and content. | `Sites.Selected` granted per OneDrive site, where your tenant's process allows it. |
-| Mail restore | `Mail.ReadWrite` | Create folders and import MIME. | Exchange RBAC for Applications: `Application Mail.ReadWrite` scoped to the mailboxes you allow restores into. |
+| Mail restore (`mime_v1`, default) | `Mail.ReadWrite` | Create folders, import MIME and patch message metadata (`isRead`, `categories`, `flag`, `importance`). | Exchange RBAC for Applications: `Application Mail.ReadWrite` scoped to the mailboxes you allow restores into. |
+| Mail restore (`import_mime_beta`, opt-in) | `Mail-Advanced.ReadWrite.All`, `Mail.ReadWrite` | Non-draft MIME import via `/beta/.../importMime` plus folder creation and metadata patch. Requires `graph.allow_beta_apis = true`. | Keep on a dedicated restore app; see [mail-restore-fidelity.md](mail-restore-fidelity.md). |
+| Mail restore (`mailbox_import_export`, opt-in) | `MailboxItem.ImportExport.All`, `Mail.ReadWrite` | Full-fidelity FTF import via `createImportSession` and pre-authenticated `importUrl` (no bearer token forwarded). | Exchange RBAC for Applications: `Application MailboxItem.ImportExport` and `Application Mail.ReadWrite` scoped to allowed mailboxes. |
 | OneDrive restore | `Files.ReadWrite.All` | Create folders, upload files. | `Sites.Selected` with write on approved OneDrive sites. |
 | Restore test | `Mail.ReadWrite`, `Files.ReadWrite.All` | Restore to and read back from safe targets. | Scope both to the throwaway mailbox and OneDrive only. |
 

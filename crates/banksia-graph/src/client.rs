@@ -158,6 +158,42 @@ impl GraphClient {
         }
     }
 
+    /// Resolve a relative path against the Graph `/beta` prefix on the same
+    /// origin as `base_url`. Refuses absolute URLs and dot segments.
+    pub fn resolve_beta(&self, path: &str) -> Result<Url, GraphError> {
+        if path.starts_with("https://") || path.starts_with("http://") {
+            return Err(GraphError::Refused(
+                "beta requests must use a relative path".into(),
+            ));
+        }
+        let path_part = path.split(['?', '#']).next().unwrap_or("");
+        if path_part.split('/').any(crate::is_dot_segment) {
+            return Err(GraphError::Refused(
+                "path contains a '.' or '..' segment".into(),
+            ));
+        }
+        let base_str = self.base.as_str().trim_end_matches('/');
+        let beta_base = match base_str.strip_suffix("/v1.0") {
+            Some(prefix) => format!("{prefix}/beta"),
+            None if base_str.ends_with("/beta") => base_str.to_string(),
+            None => format!("{base_str}/beta"),
+        };
+        let p = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
+        let u = Url::parse(&format!("{beta_base}{p}"))
+            .map_err(|e| GraphError::Refused(format!("invalid beta path: {e}")))?;
+        if !same_origin(&u, &self.base) {
+            return Err(GraphError::Refused(format!(
+                "beta link points outside the Graph origin ({})",
+                u.host_str().unwrap_or("?")
+            )));
+        }
+        Ok(u)
+    }
+
     fn backoff(&self, attempt: u32) -> Duration {
         let exp = self
             .settings
@@ -353,6 +389,74 @@ impl GraphClient {
             )
             .await?;
         decode(resp).await
+    }
+
+    /// POST raw bytes to a Graph `/beta` endpoint (for example `importMime`).
+    /// Not repeated after ambiguous failures.
+    pub async fn post_beta_bytes<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Bytes,
+        content_type: &'static str,
+    ) -> Result<T, GraphError> {
+        let url = self.resolve_beta(path)?;
+        let resp = self
+            .execute(
+                Method::POST,
+                url,
+                Body::Bytes(body, content_type),
+                &[],
+                Repeat::OnlyIfRejected,
+            )
+            .await?;
+        let resp = error_for_status(resp).await?;
+        decode(resp).await
+    }
+
+    /// POST JSON to a pre-authenticated URL (for example a mailbox import
+    /// session `importUrl`). Never attaches a bearer token and never retries
+    /// after ambiguous failures.
+    pub async fn post_anon_json<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &Value,
+    ) -> Result<T, GraphError> {
+        let u = Url::parse(url)
+            .map_err(|e| GraphError::Refused(format!("invalid pre-authenticated URL: {e}")))?;
+        if u.scheme() != "https" && !self.settings.allow_http {
+            return Err(GraphError::Refused(
+                "pre-authenticated URL must use https".into(),
+            ));
+        }
+        let _permit = self.sem.acquire().await.expect("semaphore is never closed");
+        let mut attempt = 0u32;
+        loop {
+            match self.anon.post(u.clone()).json(body).send().await {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    if matches!(st, 429 | 503) && attempt < self.settings.max_retries {
+                        let wait = self
+                            .retry_after(&resp)
+                            .unwrap_or_else(|| self.backoff(attempt));
+                        attempt += 1;
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    let resp = error_for_status(resp).await?;
+                    return decode(resp).await;
+                }
+                Err(e)
+                    if (e.is_connect() || e.is_builder())
+                        && attempt < self.settings.max_retries =>
+                {
+                    let _ = e;
+                    let wait = self.backoff(attempt);
+                    attempt += 1;
+                    tokio::time::sleep(wait).await;
+                }
+                Err(e) => return Err(GraphError::Transport(e.without_url().to_string())),
+            }
+        }
     }
 
     pub async fn patch_json<T: DeserializeOwned>(

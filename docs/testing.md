@@ -48,3 +48,5 @@ Safeguards:
 - `restore-test run` only writes to the configured `restore_test` targets, and configuration is rejected unless those targets are also listed in `restore.allowed_targets`.
 - Test restores always go to a new `Banksia Restore/<plan id>` folder in the target. They never overwrite or delete.
 - `graph.allow_insecure_http_for_tests` is rejected for anything other than a loopback address, so a live configuration cannot downgrade to HTTP.
+
+To compare mail restore fidelity (`mime_v1` versus `import_mime_beta` or `mailbox_import_export`) against your throwaway mailbox, follow the opt-in fidelity test steps in [mail-restore-fidelity.md](mail-restore-fidelity.md#measurement-status-and-opt-in-live-fidelity-test).

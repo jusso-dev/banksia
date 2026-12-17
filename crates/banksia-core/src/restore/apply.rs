@@ -1,19 +1,26 @@
 //! Execute a restore plan against the tenant.
 
-use super::{Action, RestorePlan, journal::Journal};
-use crate::{backup::resolve_user, repo::Repository};
+use super::{
+    Action, RestorePlan,
+    journal::Journal,
+    mail_engine::{self, ImportRequest},
+};
+use crate::{
+    backup::resolve_user,
+    config::MailRestoreEngine,
+    repo::Repository,
+    snapshot::{MessageFormat, MessageMetadata},
+};
 use anyhow::{Context, Result, bail};
 use banksia_graph::{
     GraphClient, drive_path, odata_str, seg,
     types::{Drive, DriveItem, MailFolder, Message, UploadSession},
 };
-use base64::Engine;
 use serde::Serialize;
 use serde_json::json;
 use std::{collections::HashMap, path::PathBuf, time::Instant};
 
-/// Graph limits a MIME message create request to about 4 MB after base64.
-pub const MAX_MIME_IMPORT: u64 = 3 * 1024 * 1024;
+pub use super::mail_engine::MAX_MIME_IMPORT;
 
 pub struct ApplyContext<'a> {
     pub repo: &'a Repository,
@@ -24,6 +31,10 @@ pub struct ApplyContext<'a> {
     pub enabled: bool,
     /// UPNs or object ids that this apply may write into.
     pub allowed_targets: Vec<String>,
+    /// Engine used for mail message imports.
+    pub mail_engine: MailRestoreEngine,
+    /// Explicit opt-in required before any beta Graph API is called.
+    pub allow_beta_apis: bool,
     pub operator: String,
     /// Label for audit events, for example `restore` or `restore_test`.
     pub audit_kind: &'static str,
@@ -92,6 +103,15 @@ pub async fn check(ctx: &ApplyContext<'_>, plan: &RestorePlan) -> Result<()> {
         .await
         .context("cannot load the plan's source snapshot")?;
     super::validate_against_snapshot(plan, &snap)?;
+    if plan.source.workload == crate::config::Workload::Mail
+        && ctx.mail_engine.uses_beta()
+        && !ctx.allow_beta_apis
+    {
+        bail!(
+            "mail engine \"{}\" uses Microsoft Graph beta APIs; set graph.allow_beta_apis = true to opt in",
+            ctx.mail_engine
+        );
+    }
     let t = &plan.target;
     let allowed = ctx
         .allowed_targets
@@ -152,6 +172,7 @@ pub async fn apply(
                 "source_principal_tag": plan.source.principal_tag,
                 "snapshot": plan.source.snapshot_id,
                 "workload": plan.source.workload,
+                "mail_engine": ctx.mail_engine,
                 "summary": plan.summary,
             }),
         )
@@ -310,11 +331,19 @@ impl Executor<'_, '_> {
             Action::Message {
                 folder,
                 internet_message_id,
+                format,
+                metadata,
                 content,
                 ..
             } => {
-                self.message(folder, internet_message_id.as_deref(), content)
-                    .await
+                self.message(
+                    folder,
+                    internet_message_id.as_deref(),
+                    format.unwrap_or_default(),
+                    metadata.as_ref(),
+                    content,
+                )
+                .await
             }
             Action::DriveFolder { path } => self.drive_folder(path).await,
             Action::File {
@@ -396,15 +425,16 @@ impl Executor<'_, '_> {
         &mut self,
         folder: &[String],
         imid: Option<&str>,
+        format: MessageFormat,
+        metadata: Option<&MessageMetadata>,
         content: &crate::repo::ContentRef,
     ) -> Result<Step> {
-        if content.size > MAX_MIME_IMPORT {
-            bail!(
-                "message is {} bytes; MIME import through Graph v1.0 is limited to about {} bytes (see issue #10)",
-                content.size,
-                MAX_MIME_IMPORT
-            );
-        }
+        mail_engine::preflight(
+            self.ctx.mail_engine,
+            self.ctx.allow_beta_apis,
+            format,
+            content.size,
+        )?;
         let folder_id = match self.mail_folders.get(&lower(folder)) {
             Some(Some(id)) => id.clone(),
             Some(None) => return Ok((Outcome::WouldCreate, None, None)),
@@ -431,17 +461,21 @@ impl Executor<'_, '_> {
         if self.dry_run {
             return Ok((Outcome::WouldCreate, None, detail));
         }
-        let mime = self.ctx.repo.read_content(content).await?;
-        let body = base64::engine::general_purpose::STANDARD.encode(&mime);
-        let m: Message = self
-            .g()
-            .post_bytes(
-                &format!("/users/{}/mailFolders/{folder_id}/messages", self.user),
-                body.into_bytes().into(),
-                "text/plain",
-            )
-            .await?;
-        Ok((Outcome::Created, Some(m.id), detail))
+        let payload = self.ctx.repo.read_content(content).await?;
+        let id = mail_engine::import_message(
+            self.g(),
+            self.ctx.mail_engine,
+            self.ctx.allow_beta_apis,
+            ImportRequest {
+                user_id: &self.user,
+                folder_id: &folder_id,
+                format,
+                payload: &payload,
+                metadata,
+            },
+        )
+        .await?;
+        Ok((Outcome::Created, Some(id), detail))
     }
 
     // --------------------------------------------------------- drive --

@@ -1,12 +1,12 @@
 //! Exchange Online mailbox backup: folder tree, per-folder message delta, MIME.
 
 use super::Run;
-use crate::snapshot::{MailFolderEntry, MailSnapshot, MessageEntry, Principal};
+use crate::snapshot::{MailFolderEntry, MailSnapshot, MessageEntry, MessageMetadata, Principal};
 use anyhow::Result;
 use banksia_graph::types::{MailFolder, Message};
 use std::collections::{BTreeMap, HashMap};
 
-const SELECT: &str = "$select=subject,from,receivedDateTime,internetMessageId,changeKey,parentFolderId,hasAttachments";
+const SELECT: &str = "$select=subject,from,receivedDateTime,internetMessageId,changeKey,parentFolderId,hasAttachments,isRead,isDraft,importance,categories,flag";
 
 pub(crate) async fn list_folders(run: &Run<'_>, user_id: &str) -> Result<Vec<MailFolderEntry>> {
     let mut out = Vec::new();
@@ -177,6 +177,13 @@ pub(crate) async fn backup(
                     }
                 }
             };
+            let meta = MessageMetadata {
+                is_read: m.is_read,
+                is_draft: m.is_draft,
+                importance: m.importance,
+                categories: m.categories.unwrap_or_default(),
+                flag_status: m.flag.and_then(|f| f.flag_status),
+            };
             current.insert(
                 m.id.clone(),
                 MessageEntry {
@@ -187,6 +194,8 @@ pub(crate) async fn backup(
                     from: m.from.and_then(|f| f.email_address).and_then(|e| e.address),
                     received: m.received_date_time,
                     internet_message_id: m.internet_message_id,
+                    format: None,
+                    metadata: (!meta.is_empty()).then_some(meta),
                     content,
                 },
             );

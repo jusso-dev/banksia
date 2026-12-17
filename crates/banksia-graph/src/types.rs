@@ -36,6 +36,12 @@ pub struct Recipient {
     pub email_address: Option<EmailAddress>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowupFlag {
+    pub flag_status: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -47,9 +53,26 @@ pub struct Message {
     pub internet_message_id: Option<String>,
     pub has_attachments: Option<bool>,
     pub parent_folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_draft: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<FollowupFlag>,
     /// Present in delta responses for deleted or moved-out messages.
     #[serde(rename = "@removed", default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MailboxImportSession {
+    pub import_url: String,
+    pub expiration_date_time: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

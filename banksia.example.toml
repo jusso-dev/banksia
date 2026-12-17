@@ -35,6 +35,8 @@ master_key = { file = "/etc/banksia/master.key" }
 [graph]
 max_retries = 8
 concurrency = 4
+# Required only when opting into a Microsoft Graph /beta engine (see docs/mail-restore-fidelity.md).
+# allow_beta_apis = false
 
 [state]
 dir = "/var/lib/banksia/state"
@@ -56,6 +58,9 @@ workloads = ["mail"]
 [restore]
 # Restores into the tenant are refused unless enabled.
 enabled = false
+# Mail import engine: "mime_v1" (default, GA v1.0), "import_mime_beta" (requires
+# graph.allow_beta_apis = true) or "mailbox_import_export" (FTF snapshots).
+# mail_engine = "mime_v1"
 allowed_targets = [
   "adele@contoso.onmicrosoft.com",
   "restore-test@contoso.onmicrosoft.com",

@@ -2,12 +2,12 @@ mod common;
 
 use banksia_core::{
     backup,
-    config::Workload,
+    config::{MailRestoreEngine, Workload},
     restore::{
         self, PlanRequest, Selection,
         apply::{ApplyContext, Outcome, apply},
     },
-    snapshot::Snapshot,
+    snapshot::{MessageFormat, Snapshot},
 };
 use banksia_fakegraph::FakeUser;
 use common::*;
@@ -57,12 +57,24 @@ async fn snap(r: &R, w: Workload) -> Snapshot {
 }
 
 fn ctx<'a>(r: &'a R, enabled: bool, allowed: &[&str]) -> ApplyContext<'a> {
+    ctx_with_engine(r, enabled, allowed, MailRestoreEngine::MimeV1, false)
+}
+
+fn ctx_with_engine<'a>(
+    r: &'a R,
+    enabled: bool,
+    allowed: &[&str],
+    mail_engine: MailRestoreEngine,
+    allow_beta_apis: bool,
+) -> ApplyContext<'a> {
     ApplyContext {
         repo: &r.env.repo,
         graph: &r.restore_graph,
         state_dir: r.env.state.path().to_path_buf(),
         enabled,
         allowed_targets: allowed.iter().map(|s| s.to_string()).collect(),
+        mail_engine,
+        allow_beta_apis,
         operator: "test-operator".into(),
         audit_kind: "restore",
     }
@@ -518,4 +530,179 @@ async fn empty_folder_selection_is_refused() {
         );
         assert!(e.is_err(), "{f:?}");
     }
+}
+
+#[tokio::test]
+async fn mail_engines_restore_metadata_and_non_draft_fidelity() {
+    let r = setup().await;
+    let kickoff_id = r
+        .env
+        .tenant
+        .messages_in(&r.u, "Inbox/Projects")
+        .into_iter()
+        .find(|m| m.subject == "Banksia kickoff")
+        .unwrap()
+        .id;
+    r.env
+        .tenant
+        .set_message_metadata(&kickoff_id, true, "high", &["Finance", "Urgent"], "flagged");
+
+    let s = snap(&r, Workload::Mail).await;
+
+    // 1. Default mime_v1 restores MIME + Exchange metadata (isRead, categories,
+    //    flag, importance), while Exchange still flags it as a draft.
+    let (plan_v1, _, hash_v1) = plan_for(
+        &r,
+        &s,
+        Selection::MailMessages(vec![kickoff_id.clone()]),
+        &r.target,
+        false,
+    );
+    let rep_v1 = apply(&ctx(&r, true, &[&r.target.upn]), &plan_v1, &hash_v1, false)
+        .await
+        .unwrap();
+    assert!(rep_v1.ok(), "{:#?}", rep_v1.results);
+    let dest_v1 = format!("Banksia Restore/{}/Inbox/Projects", plan_v1.plan_id);
+    let got_v1 = &r.env.tenant.messages_in(&r.target, &dest_v1)[0];
+    assert!(
+        got_v1.is_draft,
+        "v1.0 MIME import models Exchange draft flag"
+    );
+    assert!(got_v1.is_read);
+    assert_eq!(got_v1.importance, "high");
+    assert_eq!(got_v1.categories, vec!["Finance", "Urgent"]);
+    assert_eq!(got_v1.flag_status, "flagged");
+
+    // 2. import_mime_beta is refused without allow_beta_apis = true.
+    let (plan_beta, _, hash_beta) = plan_for(
+        &r,
+        &s,
+        Selection::MailMessages(vec![kickoff_id.clone()]),
+        &r.target,
+        false,
+    );
+    let err = apply(
+        &ctx_with_engine(
+            &r,
+            true,
+            &[&r.target.upn],
+            MailRestoreEngine::ImportMimeBeta,
+            false,
+        ),
+        &plan_beta,
+        &hash_beta,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("allow_beta_apis"), "{err}");
+
+    // 3. With allow_beta_apis = true, import_mime_beta restores non-draft + metadata.
+    let rep_beta = apply(
+        &ctx_with_engine(
+            &r,
+            true,
+            &[&r.target.upn],
+            MailRestoreEngine::ImportMimeBeta,
+            true,
+        ),
+        &plan_beta,
+        &hash_beta,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(rep_beta.ok(), "{:#?}", rep_beta.results);
+    let dest_beta = format!("Banksia Restore/{}/Inbox/Projects", plan_beta.plan_id);
+    let got_beta = &r.env.tenant.messages_in(&r.target, &dest_beta)[0];
+    assert!(!got_beta.is_draft, "importMime creates non-draft messages");
+    assert!(got_beta.is_read);
+    assert_eq!(got_beta.importance, "high");
+    assert_eq!(got_beta.categories, vec!["Finance", "Urgent"]);
+    assert_eq!(got_beta.flag_status, "flagged");
+
+    // 4. mailbox_import_export refuses MIME-only snapshots with actionable guidance.
+    let (plan_ftf_err, _, hash_ftf_err) = plan_for(
+        &r,
+        &s,
+        Selection::MailMessages(vec![kickoff_id.clone()]),
+        &r.target,
+        false,
+    );
+    let rep_ftf_err = apply(
+        &ctx_with_engine(
+            &r,
+            true,
+            &[&r.target.upn],
+            MailRestoreEngine::MailboxImportExport,
+            false,
+        ),
+        &plan_ftf_err,
+        &hash_ftf_err,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep_ftf_err.failed, 1, "{:#?}", rep_ftf_err.results);
+    let detail = rep_ftf_err
+        .results
+        .iter()
+        .find(|x| x.outcome == Outcome::Failed)
+        .unwrap()
+        .detail
+        .as_deref()
+        .unwrap();
+    assert!(detail.contains("Fast Transfer Format"), "{detail}");
+
+    // 5. mailbox_import_export succeeds on FTF-tagged snapshots via createImportSession
+    //    without leaking bearer tokens to the pre-authenticated importUrl.
+    let mut ftf_snap = s.clone();
+    ftf_snap.id = format!("{}-ftf", s.id);
+    for m in &mut ftf_snap.mail.as_mut().unwrap().messages {
+        m.format = Some(MessageFormat::Ftf);
+    }
+    r.env.repo.save_snapshot(&ftf_snap).await.unwrap();
+    let (plan_ftf, _, hash_ftf) = plan_for(
+        &r,
+        &ftf_snap,
+        Selection::MailMessages(vec![kickoff_id]),
+        &r.target,
+        false,
+    );
+    let rep_ftf = apply(
+        &ctx_with_engine(
+            &r,
+            true,
+            &[&r.target.upn],
+            MailRestoreEngine::MailboxImportExport,
+            false,
+        ),
+        &plan_ftf,
+        &hash_ftf,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(rep_ftf.ok(), "{:#?}", rep_ftf.results);
+    let dest_ftf = format!("Banksia Restore/{}/Inbox/Projects", plan_ftf.plan_id);
+    let got_ftf = &r.env.tenant.messages_in(&r.target, &dest_ftf)[0];
+    assert!(!got_ftf.is_draft);
+    assert_eq!(r.env.tenant.token_leaks(), 0);
+}
+
+#[test]
+fn legacy_v1_snapshot_without_metadata_or_format_deserializes() {
+    let raw = serde_json::json!({
+        "id": "AAMkmsg-1",
+        "folder_id": "AAMkfolder-1",
+        "change_key": "ck-1",
+        "subject": "Legacy",
+        "from": "megan@contoso.onmicrosoft.com",
+        "received": "2026-11-20T01:02:03Z",
+        "internet_message_id": "<legacy@contoso.onmicrosoft.com>",
+        "content": { "size": 10, "sha256": "00", "chunks": ["ab"] }
+    });
+    let entry: banksia_core::snapshot::MessageEntry = serde_json::from_value(raw).unwrap();
+    assert_eq!(entry.content_format(), MessageFormat::Mime);
+    assert!(entry.metadata.is_none());
 }

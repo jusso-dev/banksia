@@ -7,6 +7,8 @@ All notable changes to Banksia are recorded here. The format follows [Keep a Cha
 ### Added
 
 - Entra ID object backup and restore design note in `docs/entra-id.md` ([#9](https://github.com/jusso-dev/banksia/issues/9)).
+- Mail restore fidelity evaluation, engine comparison table and beta API decision record in `docs/mail-restore-fidelity.md` ([#10](https://github.com/jusso-dev/banksia/issues/10)).
+- Pluggable mail restore engines (`restore.mail_engine`: `mime_v1`, `import_mime_beta` gated behind `graph.allow_beta_apis = true`, and `mailbox_import_export`) behind the same restore plan and approval model, plus backup/restore and verification of `isRead`, `importance`, `categories` and follow-up `flag` metadata ([#10](https://github.com/jusso-dev/banksia/issues/10)).
 
 ### Changed
 

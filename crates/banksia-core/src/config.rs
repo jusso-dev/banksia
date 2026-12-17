@@ -48,6 +48,10 @@ pub struct GraphConfig {
     pub max_retries: u32,
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
+    /// Allow Microsoft Graph `/beta` endpoints when an opt-in engine requires them.
+    /// Off by default: beta APIs can change without notice.
+    #[serde(default)]
+    pub allow_beta_apis: bool,
     /// Allow plain HTTP base URLs. Only for local fakes in tests.
     #[serde(default)]
     pub allow_insecure_http_for_tests: bool,
@@ -59,6 +63,7 @@ impl Default for GraphConfig {
             base_url: default_graph(),
             max_retries: default_retries(),
             concurrency: default_concurrency(),
+            allow_beta_apis: false,
             allow_insecure_http_for_tests: false,
         }
     }
@@ -217,6 +222,48 @@ fn default_workloads() -> Vec<Workload> {
     vec![Workload::Mail, Workload::Drive]
 }
 
+/// Mail restore import engine.
+///
+/// See `docs/mail-restore-fidelity.md` for the fidelity comparison, required
+/// permissions and beta API policy.
+#[derive(Debug, Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MailRestoreEngine {
+    /// Graph v1.0 MIME import (`POST /mailFolders/{id}/messages` with
+    /// `text/plain`) plus v1.0 metadata PATCH. GA only; Exchange may mark
+    /// restored items as drafts.
+    #[default]
+    MimeV1,
+    /// Graph `/beta` non-draft MIME import (`POST /mailFolders/{id}/importMime`)
+    /// plus v1.0 metadata PATCH. Requires `graph.allow_beta_apis = true` and
+    /// `Mail-Advanced.ReadWrite.All`.
+    ImportMimeBeta,
+    /// Graph Mailbox Import and Export API (`createImportSession` + anonymous
+    /// `importUrl` upload). Requires FTF-formatted snapshots and
+    /// `MailboxItem.ImportExport.All`.
+    MailboxImportExport,
+}
+
+impl MailRestoreEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MailRestoreEngine::MimeV1 => "mime_v1",
+            MailRestoreEngine::ImportMimeBeta => "import_mime_beta",
+            MailRestoreEngine::MailboxImportExport => "mailbox_import_export",
+        }
+    }
+
+    pub fn uses_beta(self) -> bool {
+        matches!(self, MailRestoreEngine::ImportMimeBeta)
+    }
+}
+
+impl std::fmt::Display for MailRestoreEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestoreConfig {
@@ -226,6 +273,9 @@ pub struct RestoreConfig {
     /// Users (UPN or object id) that restores may write into.
     #[serde(default)]
     pub allowed_targets: Vec<String>,
+    /// Engine used to import messages back into Exchange Online.
+    #[serde(default)]
+    pub mail_engine: MailRestoreEngine,
     pub auth: Option<AppCredentials>,
 }
 
@@ -306,6 +356,12 @@ impl Config {
         }
         if self.restore.enabled && self.restore.auth.is_none() {
             bail!("restore.enabled is true but restore.auth is not configured");
+        }
+        if self.restore.mail_engine.uses_beta() && !self.graph.allow_beta_apis {
+            bail!(
+                "restore.mail_engine = \"{}\" uses Microsoft Graph beta APIs; set graph.allow_beta_apis = true to opt in",
+                self.restore.mail_engine
+            );
         }
         if let Some(rt) = &self.restore_test {
             if let Some(a) = &rt.auth {
@@ -474,5 +530,30 @@ id = "adele@contoso.onmicrosoft.com"
             "{BASE}\n[restore]\nallowed_targets = [\"T@x\"]\n[restore_test]\nmail_target = \"t@x\"\n"
         );
         assert!(Config::parse(&t).is_ok());
+    }
+
+    #[test]
+    fn beta_mail_engine_requires_explicit_opt_in() {
+        let base_cfg = Config::parse(BASE).unwrap();
+        assert_eq!(base_cfg.restore.mail_engine, MailRestoreEngine::MimeV1);
+        assert!(!base_cfg.graph.allow_beta_apis);
+
+        let no_opt_in = format!("{BASE}\n[restore]\nmail_engine = \"import_mime_beta\"\n");
+        let err = Config::parse(&no_opt_in).unwrap_err().to_string();
+        assert!(err.contains("allow_beta_apis"), "{err}");
+
+        let opted_in = format!(
+            "{BASE}\n[graph]\nallow_beta_apis = true\n[restore]\nmail_engine = \"import_mime_beta\"\n"
+        );
+        let cfg = Config::parse(&opted_in).unwrap();
+        assert_eq!(cfg.restore.mail_engine, MailRestoreEngine::ImportMimeBeta);
+        assert!(cfg.graph.allow_beta_apis);
+
+        let ftf = format!("{BASE}\n[restore]\nmail_engine = \"mailbox_import_export\"\n");
+        let cfg = Config::parse(&ftf).unwrap();
+        assert_eq!(
+            cfg.restore.mail_engine,
+            MailRestoreEngine::MailboxImportExport
+        );
     }
 }
