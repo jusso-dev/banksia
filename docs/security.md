@@ -99,7 +99,7 @@ Writes into the tenant follow these rules:
 7. **Separate credentials.** Restore uses a different app registration from backup.
 8. **Dry run.** `restore apply --dry-run` performs every check without writing.
 
-For two-person control, keep the restore app's certificate in a secret store that only approvers can release, and have the operator prepare the plan without it.
+For two-person control, keep the restore app's certificate in a secret store that only approvers can release, and have the operator prepare the plan without it. Planned Entra ID restores add a separate enable switch, a dedicated restore app, two-person signed approvals, plan expiry and break-glass exclusion checks; see [entra-id.md](entra-id.md).
 
 ## Live tenant testing
 

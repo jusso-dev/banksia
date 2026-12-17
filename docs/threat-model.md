@@ -93,3 +93,4 @@ Status: v1.0, November 2026. Tracks issue #1. Method: assets, trust boundaries, 
 - Restore idempotency relies on a local journal and tenant lookups; a restore marker extended property on messages is planned.
 - MIME import through Graph v1.0 can mark restored mail as drafts (issue #10).
 - Snapshot manifests are single documents and grow with mailbox size.
+- Entra ID backup and restore is designed in [entra-id.md](entra-id.md) (including its threat model delta and stricter approval requirements) and not yet implemented.

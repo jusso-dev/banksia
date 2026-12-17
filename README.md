@@ -20,7 +20,7 @@ Version 1.0. The command line, configuration file, repository format (version 1)
 | OneDrive | Incremental, hash-verified backup; restore a file or folder, in place or to a new folder |
 | Restore tests | Sampled restore to a throwaway mailbox and OneDrive, read back and verified, signed evidence pack |
 | Storage | Azure Blob, Cloudflare R2 (S3 API), local directory; client-side encryption; write once |
-| SharePoint, Teams, Entra ID | Designed, not built ([#9](https://github.com/jusso-dev/banksia/issues/9)) |
+| SharePoint, Teams, Entra ID | Entra ID [designed](docs/entra-id.md), not built ([#9](https://github.com/jusso-dev/banksia/issues/9)); SharePoint and Teams planned |
 
 ## How it works
 
@@ -122,6 +122,7 @@ Secrets are supplied through environment variables or files named in `banksia.to
 ## Documentation
 
 - [Architecture](docs/architecture.md)
+- [Entra ID design](docs/entra-id.md): planned Entra ID object backup, recovery modes, dependency ordering and permissions
 - [Security](docs/security.md): permissions per operation, encryption, immutability, retention and restore authorisation
 - [Threat model](docs/threat-model.md)
 - [Testing](docs/testing.md), including the opt-in live test
