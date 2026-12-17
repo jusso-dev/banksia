@@ -4,6 +4,10 @@ All notable changes to Banksia are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- Entra ID object backup and restore design note in `docs/entra-id.md` ([#9](https://github.com/jusso-dev/banksia/issues/9)).
+
 ### Changed
 
 - README: status badges, macOS install note, evidence pack location, environment variables and vulnerability reporting.

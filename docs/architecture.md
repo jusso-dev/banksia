@@ -173,7 +173,7 @@ Evidence records what was tested, when, from which snapshot, the snapshot age, t
 
 Workloads share the repository, snapshot, restore plan and evidence formats. Adding one means adding a backup module, item kinds and restore actions.
 
-- **Entra ID objects** (issue #9). Workload `entra`, principal tag derived from the tenant id. Items are JSON documents per object (users, groups, applications, service principals, conditional access policies) with relationship lists. Restore actions will be restore-from-soft-delete (`/directory/deletedItems/{id}/restore`) and attribute-level patch with a diff shown in the plan. Expect stricter approval than mail or files.
+- **Entra ID objects** (issue #9, [entra-id.md](entra-id.md)). Workload `entra`, principal tag derived from the tenant's canonical GUID. Items are canonicalised JSON documents per object (users, groups, applications, service principals, Conditional Access policies) with relationship lists and evidence-only collections. Restore actions prefer soft-delete recovery (`/directory/deletedItems/{id}/restore`) over recreation, enforce dependency ordering, diff against the live tenant with precondition hashes, and require stricter approval than mail or files.
 - **SharePoint sites.** Workload `site`, reusing the drive engine per document library.
 - **Teams.** Files first (they live in SharePoint), then channel messages. Chat restore through Graph is limited and needs its own design.
 - **Microsoft 365 Backup Storage** as an optional engine for very large tenants, behind the same restore plan and evidence model.
