@@ -314,3 +314,48 @@ async fn dot_segments_cannot_escape_a_drive_path() {
     assert!(matches!(e, GraphError::Refused(_)));
     assert_eq!(t.token_requests(), 0, "refused before any token is used");
 }
+
+#[tokio::test]
+async fn beta_url_resolution_and_anon_import_session_do_not_leak_tokens() {
+    let t = FakeTenant::start().await;
+    let u = t.add_user("a@x", "A");
+    let inbox = t.folder_id(&u, "Inbox").unwrap();
+    let g = client(&t, "restore-app", "s");
+
+    let beta = g
+        .resolve_beta("/users/a@x/mailFolders/f/importMime")
+        .unwrap();
+    assert!(beta.path().starts_with("/beta/"), "{beta}");
+    assert!(matches!(
+        g.resolve_beta("https://evil.example/beta/users/a@x"),
+        Err(GraphError::Refused(_))
+    ));
+    assert!(matches!(
+        g.resolve_beta("/users/../beta"),
+        Err(GraphError::Refused(_))
+    ));
+
+    let sess: banksia_graph::types::MailboxImportSession = g
+        .post_json(
+            &format!("/admin/exchange/mailboxes/{}/createImportSession", u.id),
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    let imported: serde_json::Value = g
+        .post_anon_json(
+            &sess.import_url,
+            &serde_json::json!({
+                "FolderId": inbox,
+                "Mode": "create",
+                "Data": base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    b"Subject: FTF\r\nMessage-ID: <ftf@x>\r\n\r\nbody"
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(imported["id"].as_str().is_some());
+    assert_eq!(t.token_leaks(), 0);
+}

@@ -123,6 +123,7 @@ Secrets are supplied through environment variables or files named in `banksia.to
 
 - [Architecture](docs/architecture.md)
 - [Entra ID design](docs/entra-id.md): planned Entra ID object backup, recovery modes, dependency ordering and permissions
+- [Mail restore fidelity](docs/mail-restore-fidelity.md): comparison of mail import engines, beta API policy and permissions
 - [Security](docs/security.md): permissions per operation, encryption, immutability, retention and restore authorisation
 - [Threat model](docs/threat-model.md)
 - [Testing](docs/testing.md), including the opt-in live test

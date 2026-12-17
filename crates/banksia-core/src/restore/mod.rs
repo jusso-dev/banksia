@@ -6,11 +6,12 @@
 
 pub mod apply;
 mod journal;
+pub mod mail_engine;
 
 use crate::{
     config::Workload,
     repo::{ContentRef, Repository},
-    snapshot::{MailSnapshot, Snapshot},
+    snapshot::{MailSnapshot, MessageFormat, MessageMetadata, Snapshot},
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,10 @@ pub enum Action {
         folder: Vec<String>,
         internet_message_id: Option<String>,
         subject: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<MessageFormat>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<MessageMetadata>,
         content: ContentRef,
     },
     DriveFolder {
@@ -262,6 +267,8 @@ pub fn build_plan(repo: &Repository, req: PlanRequest<'_>) -> Result<RestorePlan
                     folder: [prefix.clone(), mail_components(mail, &m.folder_id)].concat(),
                     internet_message_id: m.internet_message_id.clone(),
                     subject: m.subject.clone(),
+                    format: m.format,
+                    metadata: m.metadata.clone(),
                     content: m.content.clone(),
                 });
             }
@@ -464,6 +471,8 @@ pub fn validate_against_snapshot(plan: &RestorePlan, snap: &Snapshot) -> Result<
                     folder,
                     internet_message_id,
                     subject,
+                    format,
+                    metadata,
                     content,
                 },
                 Workload::Mail,
@@ -478,6 +487,8 @@ pub fn validate_against_snapshot(plan: &RestorePlan, snap: &Snapshot) -> Result<
                 if &m.content != content
                     || &m.internet_message_id != internet_message_id
                     || &m.subject != subject
+                    || &m.format != format
+                    || &m.metadata != metadata
                     || *folder != want
                 {
                     bail!("plan message does not match the snapshot");

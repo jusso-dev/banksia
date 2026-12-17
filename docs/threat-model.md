@@ -91,6 +91,6 @@ Status: v1.0, November 2026. Tracks issue #1. Method: assets, trust boundaries, 
 - No built-in pruning; retention relies on storage policies.
 - Approval is a hash supplied on the command line, not a signed approval from a separate identity. Signed approvals are a planned improvement.
 - Restore idempotency relies on a local journal and tenant lookups; a restore marker extended property on messages is planned.
-- MIME import through Graph v1.0 can mark restored mail as drafts (issue #10).
+- Default MIME import through Graph v1.0 (`mime_v1`) can still mark restored mail as drafts in Outlook; opt-in non-draft engines (`import_mime_beta` and `mailbox_import_export`) and beta API policy are documented in [mail-restore-fidelity.md](mail-restore-fidelity.md).
 - Snapshot manifests are single documents and grow with mailbox size.
 - Entra ID backup and restore is designed in [entra-id.md](entra-id.md) (including its threat model delta and stricter approval requirements) and not yet implemented.

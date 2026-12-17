@@ -49,6 +49,11 @@ pub struct FakeMessage {
     pub internet_message_id: Option<String>,
     pub from: Option<String>,
     pub received: String,
+    pub is_read: bool,
+    pub is_draft: bool,
+    pub importance: String,
+    pub categories: Vec<String>,
+    pub flag_status: String,
     pub change: u64,
     seq: u64,
 }
@@ -97,6 +102,8 @@ struct TenantState {
     tombstones: Vec<(u64, String, String)>,
     items: BTreeMap<String, FakeItem>,
     uploads: HashMap<String, UploadSession>,
+    /// Active mailbox import sessions: session id -> target user id.
+    import_sessions: HashMap<String, String>,
     tokens: HashMap<String, String>,
     read_only_clients: HashSet<String>,
     min_valid_seq: u64,
@@ -344,7 +351,28 @@ impl FakeTenant {
     pub fn add_message(&self, user: &FakeUser, folder_path: &str, mime: &[u8]) -> String {
         let folder = self.folder_id(user, folder_path).expect("folder exists");
         let mut s = self.st();
-        insert_message(&mut s, &user.id, &folder, mime.to_vec())
+        insert_message(&mut s, &user.id, &folder, mime.to_vec(), false)
+    }
+
+    /// Set Exchange-only message properties (read state, categories, flag,
+    /// importance) on a seeded message to test fidelity across backup/restore.
+    pub fn set_message_metadata(
+        &self,
+        id: &str,
+        is_read: bool,
+        importance: &str,
+        categories: &[&str],
+        flag_status: &str,
+    ) {
+        let mut s = self.st();
+        let seq = s.bump();
+        let m = s.messages.get_mut(id).expect("message exists");
+        m.is_read = is_read;
+        m.importance = importance.to_string();
+        m.categories = categories.iter().map(|c| c.to_string()).collect();
+        m.flag_status = flag_status.to_string();
+        m.change += 1;
+        m.seq = seq;
     }
 
     /// Change a message's metadata (new change key) without changing content.
@@ -480,7 +508,13 @@ fn split_parent(path: &str) -> (&str, &str) {
     }
 }
 
-fn insert_message(s: &mut TenantState, user_id: &str, folder: &str, mime: Vec<u8>) -> String {
+fn insert_message(
+    s: &mut TenantState,
+    user_id: &str,
+    folder: &str,
+    mime: Vec<u8>,
+    is_draft: bool,
+) -> String {
     let headers = parse_headers(&mime);
     let id = s.id("AAMkmsg");
     let seq = s.bump();
@@ -494,6 +528,11 @@ fn insert_message(s: &mut TenantState, user_id: &str, folder: &str, mime: Vec<u8
             internet_message_id: headers.get("message-id").cloned(),
             from: headers.get("from").cloned(),
             received: "2026-11-20T01:02:03Z".into(),
+            is_read: false,
+            is_draft,
+            importance: "normal".into(),
+            categories: Vec::new(),
+            flag_status: "notFlagged".into(),
             mime,
             change: 1,
             seq,
@@ -676,7 +715,22 @@ async fn handle(
         }
         return upload_fragment(&mut s, sid, &headers, &body);
     }
-    let Some(gpath) = path.strip_prefix("/v1.0") else {
+    if let Some(sid) = path.strip_prefix("/import/") {
+        if headers.contains_key(header::AUTHORIZATION) {
+            s.token_leaks += 1;
+            return err(
+                400,
+                "tokenNotAllowed",
+                "import session URL received a bearer token",
+            );
+        }
+        return mailbox_import_item(&mut s, sid, &body);
+    }
+    let (is_beta, gpath) = if let Some(p) = path.strip_prefix("/v1.0") {
+        (false, p)
+    } else if let Some(p) = path.strip_prefix("/beta") {
+        (true, p)
+    } else {
         return err(404, "notFound", "unknown path");
     };
 
@@ -704,7 +758,7 @@ async fn handle(
         s.writes += 1;
     }
     let q = query(&uri);
-    route(&mut s, &method, gpath, &q, &headers, &body)
+    route(&mut s, is_beta, &method, gpath, &q, &headers, &body)
 }
 
 fn token(s: &mut TenantState, body: &[u8]) -> Response {
@@ -742,6 +796,7 @@ fn token(s: &mut TenantState, body: &[u8]) -> Response {
 
 fn route(
     s: &mut TenantState,
+    is_beta: bool,
     method: &Method,
     path: &str,
     q: &HashMap<String, String>,
@@ -838,39 +893,62 @@ fn route(
                 .collect();
             ok(json!({"value": list}))
         }
-        (Method::POST, ["users", u, "mailFolders", f, "messages"]) => {
+        (Method::POST, ["users", u, "mailFolders", f, "messages"]) if !is_beta => {
+            import_mime_message(s, u, f, headers, body, true)
+        }
+        (Method::POST, ["users", u, "mailFolders", f, "importMime"]) if is_beta => {
+            import_mime_message(s, u, f, headers, body, false)
+        }
+        (Method::PATCH, ["users", u, "messages", m]) if !is_beta => {
             let Some(user) = s.user(u) else {
                 return err(404, "ErrorInvalidUser", "no user");
             };
-            if !s.folders.contains_key(*f) {
-                return err(404, "ErrorItemNotFound", "folder not found");
-            }
-            if s.fail_message_imports > 0 {
-                s.fail_message_imports -= 1;
-                return err(503, "ServiceUnavailable", "injected import failure");
-            }
-            let ct = headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if !ct.starts_with("text/plain") {
-                return err(
-                    400,
-                    "ErrorMimeContentInvalid",
-                    "expected base64 MIME as text/plain",
-                );
-            }
-            let cleaned: Vec<u8> = body
-                .iter()
-                .copied()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect();
-            let Ok(mime) = base64::engine::general_purpose::STANDARD.decode(cleaned) else {
-                return err(400, "ErrorMimeContentInvalidBase64String", "invalid base64");
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return err(400, "ErrorInvalidRequest", "invalid JSON");
             };
-            let f = f.to_string();
-            let id = insert_message(s, &user.id, &f, mime);
-            created(message_json(&s.messages[&id]))
+            let seq = s.bump();
+            let Some(msg) = s.messages.get_mut(*m).filter(|msg| msg.user_id == user.id) else {
+                return err(
+                    404,
+                    "ErrorItemNotFound",
+                    "The specified object was not found in the store.",
+                );
+            };
+            if let Some(r) = v.get("isRead").and_then(Value::as_bool) {
+                msg.is_read = r;
+            }
+            if let Some(imp) = v.get("importance").and_then(Value::as_str) {
+                msg.importance = imp.to_string();
+            }
+            if let Some(cats) = v.get("categories").and_then(Value::as_array) {
+                msg.categories = cats
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+            }
+            if let Some(flag) = v
+                .get("flag")
+                .and_then(|f| f.get("flagStatus"))
+                .and_then(Value::as_str)
+            {
+                msg.flag_status = flag.to_string();
+            }
+            // Note: Exchange Online ignores/rejects changing isDraft post-creation.
+            msg.change += 1;
+            msg.seq = seq;
+            ok(message_json(msg))
+        }
+        (Method::POST, ["admin", "exchange", "mailboxes", u, "createImportSession"]) => {
+            let Some(user) = s.user(u) else {
+                return err(404, "ErrorInvalidUser", "no mailbox");
+            };
+            let sid = s.id("imp");
+            s.import_sessions.insert(sid.clone(), user.id);
+            ok(json!({
+                "importUrl": format!("{}/import/{sid}?authtoken=fake", s.base),
+                "expirationDateTime": "2026-12-31T00:00:00Z",
+            }))
         }
         (Method::GET, ["users", u, "messages", m, "$value"]) => {
             let Some(user) = s.user(u) else {
@@ -1021,6 +1099,80 @@ fn create_folder(s: &mut TenantState, user: &FakeUser, parent: &str, body: &[u8]
     )
 }
 
+fn import_mime_message(
+    s: &mut TenantState,
+    u: &str,
+    f: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    is_draft: bool,
+) -> Response {
+    let Some(user) = s.user(u) else {
+        return err(404, "ErrorInvalidUser", "no user");
+    };
+    if !s.folders.contains_key(f) {
+        return err(404, "ErrorItemNotFound", "folder not found");
+    }
+    if s.fail_message_imports > 0 {
+        s.fail_message_imports -= 1;
+        return err(503, "ServiceUnavailable", "injected import failure");
+    }
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !ct.starts_with("text/plain") {
+        return err(
+            400,
+            "ErrorMimeContentInvalid",
+            "expected base64 MIME as text/plain",
+        );
+    }
+    let cleaned: Vec<u8> = body
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let Ok(mime) = base64::engine::general_purpose::STANDARD.decode(cleaned) else {
+        return err(400, "ErrorMimeContentInvalidBase64String", "invalid base64");
+    };
+    let f = f.to_string();
+    let id = insert_message(s, &user.id, &f, mime, is_draft);
+    created(message_json(&s.messages[&id]))
+}
+
+fn mailbox_import_item(s: &mut TenantState, sid: &str, body: &[u8]) -> Response {
+    let Some(user_id) = s.import_sessions.get(sid).cloned() else {
+        return err(404, "itemNotFound", "import session not found");
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return err(400, "ErrorInvalidRequest", "invalid JSON");
+    };
+    let Some(folder_id) = v.get("FolderId").and_then(Value::as_str) else {
+        return err(400, "ErrorInvalidRequest", "FolderId required");
+    };
+    let mode = v.get("Mode").and_then(Value::as_str).unwrap_or("");
+    if mode != "create" {
+        return err(400, "ErrorInvalidRequest", "Mode must be create");
+    }
+    let Some(data_b64) = v.get("Data").and_then(Value::as_str) else {
+        return err(400, "ErrorInvalidRequest", "Data required");
+    };
+    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(data_b64) else {
+        return err(400, "ErrorInvalidRequest", "Data must be valid base64");
+    };
+    if !s
+        .folders
+        .get(folder_id)
+        .is_some_and(|f| f.user_id == user_id)
+    {
+        return err(404, "ErrorItemNotFound", "folder not found");
+    }
+    s.writes += 1;
+    let id = insert_message(s, &user_id, folder_id, raw, false);
+    created(json!({ "id": id }))
+}
+
 fn message_json(m: &FakeMessage) -> Value {
     json!({
         "id": m.id,
@@ -1031,6 +1183,11 @@ fn message_json(m: &FakeMessage) -> Value {
         "internetMessageId": m.internet_message_id,
         "hasAttachments": false,
         "parentFolderId": m.folder_id,
+        "isRead": m.is_read,
+        "isDraft": m.is_draft,
+        "importance": m.importance,
+        "categories": m.categories,
+        "flag": { "flagStatus": m.flag_status },
     })
 }
 

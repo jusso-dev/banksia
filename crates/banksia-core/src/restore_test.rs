@@ -7,14 +7,14 @@
 
 use crate::{
     backup::resolve_user,
-    config::{RestoreTestConfig, Workload},
+    config::{MailRestoreEngine, RestoreTestConfig, Workload},
     evidence::{Check, EvidencePack, ItemEvidence, Policy, Verdict},
     repo::Repository,
     restore::{
         self, Action, PlanRequest, Selection,
         apply::{self, ApplyContext, MAX_MIME_IMPORT, Outcome},
     },
-    snapshot::Snapshot,
+    snapshot::{MessageMetadata, Snapshot},
 };
 use anyhow::{Context, Result};
 use banksia_graph::{GraphClient, types::Message};
@@ -35,6 +35,10 @@ pub struct RestoreTestContext<'a> {
     /// Users and workloads that are expected to have backups (from
     /// `backup.users`). Each one without a snapshot is a failed check.
     pub expected: Vec<crate::config::UserSelection>,
+    /// Mail restore engine to exercise during mail restore tests.
+    pub mail_engine: MailRestoreEngine,
+    /// Explicit opt-in required before any beta Graph API is called.
+    pub allow_beta_apis: bool,
 }
 
 /// Category for an error, safe to write into evidence. Full detail goes to
@@ -51,6 +55,15 @@ fn redact(e: &str) -> String {
         "attachment mismatch"
     } else if l.contains("body") {
         "message body mismatch"
+    } else if l.contains("isdraft") || l.contains("draft") {
+        "restored message appeared as a draft"
+    } else if l.contains("metadata")
+        || l.contains("isread")
+        || l.contains("categories")
+        || l.contains("flag")
+        || l.contains("importance")
+    {
+        "message metadata mismatch"
     } else if l.contains("subject") {
         "subject mismatch"
     } else if l.contains("internetmessageid") {
@@ -381,6 +394,8 @@ async fn test_one(
         state_dir: ctx.state_dir.clone(),
         enabled: true,
         allowed_targets: allowed,
+        mail_engine: ctx.mail_engine,
+        allow_beta_apis: ctx.allow_beta_apis,
         operator: ctx.operator.clone(),
         audit_kind: "restore_test",
     };
@@ -434,6 +449,7 @@ async fn test_one(
                     content,
                     subject,
                     internet_message_id,
+                    metadata,
                     ..
                 },
                 _,
@@ -448,6 +464,7 @@ async fn test_one(
                     content,
                     subject.as_deref(),
                     internet_message_id.as_deref(),
+                    metadata.as_ref(),
                 )
                 .await
             }
@@ -589,12 +606,13 @@ async fn verify_message(
     content: &crate::repo::ContentRef,
     subject: Option<&str>,
     imid: Option<&str>,
+    metadata: Option<&MessageMetadata>,
 ) -> Result<Vec<String>> {
     let mut passed = vec![];
     let meta: Message = ctx
         .test_graph
         .get_json(&format!(
-            "/users/{user}/messages/{message_id}?$select=subject,internetMessageId"
+            "/users/{user}/messages/{message_id}?$select=subject,internetMessageId,isDraft,isRead,importance,categories,flag"
         ))
         .await?;
     if let Some(s) = subject {
@@ -610,6 +628,54 @@ async fn verify_message(
             "internetMessageId in tenant differs from backup"
         );
         passed.push("internet_message_id".to_string());
+    }
+    if ctx.mail_engine != MailRestoreEngine::MimeV1
+        && metadata.and_then(|m| m.is_draft) != Some(true)
+    {
+        anyhow::ensure!(
+            meta.is_draft == Some(false),
+            "isDraft in tenant is {:?}, expected false for {}",
+            meta.is_draft,
+            ctx.mail_engine
+        );
+        passed.push("non_draft".to_string());
+    }
+    if let Some(want) = metadata {
+        if let Some(r) = want.is_read {
+            anyhow::ensure!(
+                meta.is_read == Some(r),
+                "isRead metadata in tenant {:?} differs from backup {r}",
+                meta.is_read
+            );
+            passed.push("is_read".to_string());
+        }
+        if !want.categories.is_empty() {
+            let got = meta.categories.as_deref().unwrap_or(&[]);
+            anyhow::ensure!(
+                got == want.categories.as_slice(),
+                "categories metadata in tenant differs from backup"
+            );
+            passed.push("categories".to_string());
+        }
+        if let Some(flag) = &want.flag_status {
+            let got = meta.flag.as_ref().and_then(|f| f.flag_status.as_deref());
+            anyhow::ensure!(
+                got == Some(flag.as_str()),
+                "flag metadata in tenant {:?} differs from backup {flag}",
+                got
+            );
+            passed.push("flag".to_string());
+        }
+        if let Some(imp) = &want.importance {
+            anyhow::ensure!(
+                meta.importance
+                    .as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(imp)),
+                "importance metadata in tenant {:?} differs from backup {imp}",
+                meta.importance
+            );
+            passed.push("importance".to_string());
+        }
     }
     // Exchange rewrites some headers on import, so compare attachments, not raw bytes.
     let restored = ctx

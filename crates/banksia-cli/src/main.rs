@@ -424,6 +424,8 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
                 seed,
                 users: user,
                 expected: cfg.backup.users.clone(),
+                mail_engine: cfg.restore.mail_engine,
+                allow_beta_apis: cfg.graph.allow_beta_apis,
             };
             let pack = banksia_core::restore_test::run(&ctx).await?;
             let dir = evidence_dir.unwrap_or_else(|| policy.evidence_dir.clone());
@@ -686,6 +688,8 @@ async fn restore_cmd(
                 state_dir: cfg.state.dir.clone(),
                 enabled: cfg.restore.enabled,
                 allowed_targets: cfg.restore.allowed_targets.clone(),
+                mail_engine: cfg.restore.mail_engine,
+                allow_beta_apis: cfg.graph.allow_beta_apis,
                 operator: banksia_core::audit::operator(),
                 audit_kind: "restore",
             };

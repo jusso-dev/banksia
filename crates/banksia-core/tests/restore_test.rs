@@ -2,7 +2,7 @@ mod common;
 
 use banksia_core::{
     backup,
-    config::{RestoreTestConfig, Workload},
+    config::{MailRestoreEngine, RestoreTestConfig, Workload},
     evidence::{self, Verdict},
     restore_test::{RestoreTestContext, run},
 };
@@ -75,6 +75,8 @@ fn ctx<'a>(t: &'a T, seed: Option<&str>) -> RestoreTestContext<'a> {
         seed: seed.map(str::to_string),
         users: vec![],
         expected: vec![],
+        mail_engine: MailRestoreEngine::MimeV1,
+        allow_beta_apis: false,
     }
 }
 
@@ -292,4 +294,26 @@ async fn partial_snapshot_fails_the_check() {
     let pack = run(&c).await.unwrap();
     assert_eq!(pack.result, Verdict::Fail);
     assert!(pack.checks[0].reasons.iter().any(|r| r.contains("partial")));
+}
+
+#[tokio::test]
+async fn restore_test_with_import_mime_beta_verifies_non_draft_and_metadata() {
+    let t = setup(26).await;
+    let mut c = ctx(&t, Some("00ff"));
+    c.mail_engine = MailRestoreEngine::ImportMimeBeta;
+    c.allow_beta_apis = true;
+    let pack = run(&c).await.unwrap();
+    assert_eq!(pack.result, Verdict::Pass, "{:#?}", pack.checks);
+    let mail = pack
+        .checks
+        .iter()
+        .find(|ch| ch.workload == Workload::Mail)
+        .unwrap();
+    assert!(
+        mail.items
+            .iter()
+            .all(|i| i.checks_passed.contains(&"non_draft".to_string())),
+        "{:#?}",
+        mail.items
+    );
 }

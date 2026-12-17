@@ -118,7 +118,7 @@ Known limit: manifests are a single JSON document. A mailbox with several hundre
 2. Enumerate the folder tree including hidden folders.
 3. For each folder, run message delta from the stored delta link (or from scratch).
 4. For new or changed messages (by `changeKey`), download MIME from `/messages/{id}/$value`, chunk, encrypt and store.
-5. Record per-message metadata: folder, subject, sender, received time, `internetMessageId`, size and content hash.
+5. Record per-message metadata: folder, subject, sender, received time, `internetMessageId`, read state, draft flag, importance, categories, follow-up flag, size and content hash.
 
 MIME is used because it keeps headers, bodies and attachments together and is accepted by Graph v1.0 for import. Calendar, contacts, archive mailboxes and mailbox permissions are follow-ups.
 
@@ -150,7 +150,7 @@ Rules:
 - **Idempotent.** Before each write, Banksia checks the journal and the tenant: messages by `internetMessageId` in the target folder, files by path, size and `quickXorHash`. A rerun after interruption skips completed work.
 - **Separate identity.** Restore uses a different app registration from backup, so the backup credential cannot write to the tenant.
 
-Known gap: messages imported from MIME through Graph v1.0 can appear as drafts in Outlook. Tracked in issue #10.
+Mail restore supports pluggable import engines (`restore.mail_engine`, see [mail-restore-fidelity.md](mail-restore-fidelity.md)): the default `mime_v1` imports MIME through Graph v1.0 and patches read state, categories, flags and importance (Exchange may still mark these items as drafts); `import_mime_beta` (opt-in with `graph.allow_beta_apis = true`) creates non-draft messages via `/beta/.../importMime`; `mailbox_import_export` restores Fast Transfer Format streams via `createImportSession` without forwarding the bearer token to `importUrl`.
 
 ## Restore tests and evidence
 
